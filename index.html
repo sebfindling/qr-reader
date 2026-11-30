@@ -27,12 +27,6 @@ body {
     color: #007bff;
 }
 
-/* canvas {
-    max-width: 100%;
-    margin-top: 20px;
-    border: 1px solid #ddd;
-} */
-
 canvas {
     display: block;
     max-width: 100%;
@@ -81,18 +75,20 @@ canvas {
 
     <canvas id="canvas"></canvas>
 
-    <div id="result">
+    <div id="result"></div>
 
-    </div>
+    <div id="reader-placeholder" style="display:none"></div>
 
-    <script src="https://unpkg.com/html5-qrcode"></script>
-    <script src="https://unpkg.com/@zxing/library@latest"></script>
+    <!-- jsQR: pure JavaScript, works in every browser, returns text + corner points -->
+    <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+    <!-- html5-qrcode: used only as a last-resort fallback for the text -->
+    <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 
     <script>
 const dropZone = document.getElementById('dropZone');
 const fileInput = document.getElementById('fileInput');
 const canvas = document.getElementById('canvas');
-const ctx = canvas.getContext('2d');
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
 const result = document.getElementById('result');
 
 dropZone.addEventListener('click', () => fileInput.click());
@@ -100,6 +96,7 @@ dropZone.addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', e => {
     const file = e.target.files[0];
     if (file) loadImage(file);
+    fileInput.value = ''; // allow selecting the same file again
 });
 
 dropZone.addEventListener('dragover', e => {
@@ -120,12 +117,11 @@ dropZone.addEventListener('drop', e => {
 });
 
 document.addEventListener('paste', e => {
-    const items = e.clipboardData.items;
+    const items = (e.clipboardData && e.clipboardData.items) || [];
 
     for (const item of items) {
         if (item.type.startsWith('image/')) {
-            const file = item.getAsFile();
-            loadImage(file);
+            loadImage(item.getAsFile());
             return;
         }
     }
@@ -138,78 +134,142 @@ function loadImage(file) {
         const img = new Image();
 
         img.onload = () => {
-            canvas.width = img.width;
-            canvas.height = img.height;
-
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
             ctx.drawImage(img, 0, 0);
-
-            scanQR();
+            scanQR(file);
         };
 
+        img.onerror = () => showError('No se pudo cargar la imagen.');
         img.src = e.target.result;
     };
 
     reader.readAsDataURL(file);
 }
 
+async function scanQR(file) {
+    result.className = '';
+    result.textContent = 'Escaneando...';
 
-async function scanQR() {
     try {
-        const qr = new Html5Qrcode("reader-placeholder");
+        // 1) Native BarcodeDetector (Safari/macOS, Chrome on macOS/Android/ChromeOS)
+        let found = await scanWithBarcodeDetector();
 
-        const resultText = await qr.scanFile(
-            dataURLToFile(canvas.toDataURL("image/png")),
-            true
-        );
+        // 2) jsQR (any browser, including Chrome/Edge/Firefox on Windows)
+        if (!found) found = scanWithJsQR();
 
-        const resultText2 = await qr.scanFileV2(
-            dataURLToFile(canvas.toDataURL("image/png")),
-            CSSFontFeatureValuesRule
-        );
+        // 3) html5-qrcode: text only, no corner points
+        if (!found) found = await scanWithHtml5Qrcode(file);
 
+        if (!found) {
+            showError('No se encontró ningún código QR.');
+            return;
+        }
 
-        //Dibujar los límites del QR detectado por html5-qrcode
-        const detector = new BarcodeDetector({
-            formats: ['qr_code']
-        });
-        const barcodes = await detector.detect(canvas);
+        if (found.points) drawQrScannerBounds(found.points);
 
-          if (barcodes.length > 0) {
-              drawQrScannerBounds(barcodes[0].cornerPoints);
-          }
-
-        result.className = "success";
-        result.textContent = resultText;
+        result.className = 'success';
+        result.textContent = found.text;
     } catch (err) {
-        result.className = "error";
-        result.textContent = `No QR found: ${err}`;
+        showError(`Error: ${err && err.message ? err.message : err}`);
+    }
+}
+
+async function scanWithBarcodeDetector() {
+    if (!('BarcodeDetector' in window)) return null;
+
+    try {
+        const supported = await BarcodeDetector.getSupportedFormats();
+        if (!supported.includes('qr_code')) return null;
+
+        const detector = new BarcodeDetector({ formats: ['qr_code'] });
+        const codes = await detector.detect(canvas);
+        if (!codes.length) return null;
+
+        return { text: codes[0].rawValue, points: codes[0].cornerPoints };
+    } catch {
+        return null; // fall through to jsQR
+    }
+}
+
+function scanWithJsQR() {
+    if (typeof jsQR !== 'function') return null;
+
+    // Try full size first, then smaller copies (jsQR does better on huge photos when downscaled)
+    const sizes = [1, 0.5, 0.25];
+
+    for (const scale of sizes) {
+        const w = Math.round(canvas.width * scale);
+        const h = Math.round(canvas.height * scale);
+        if (w < 100 || h < 100) break;
+
+        let imageData;
+        if (scale === 1) {
+            imageData = ctx.getImageData(0, 0, w, h);
+        } else {
+            const tmp = document.createElement('canvas');
+            tmp.width = w;
+            tmp.height = h;
+            const tctx = tmp.getContext('2d', { willReadFrequently: true });
+            tctx.drawImage(canvas, 0, 0, w, h);
+            imageData = tctx.getImageData(0, 0, w, h);
+        }
+
+        const code = jsQR(imageData.data, w, h, { inversionAttempts: 'attemptBoth' });
+
+        if (code) {
+            const loc = code.location;
+            const toFull = p => ({ x: p.x / scale, y: p.y / scale });
+            return {
+                text: code.data,
+                points: [
+                    toFull(loc.topLeftCorner),
+                    toFull(loc.topRightCorner),
+                    toFull(loc.bottomRightCorner),
+                    toFull(loc.bottomLeftCorner)
+                ]
+            };
+        }
+    }
+
+    return null;
+}
+
+async function scanWithHtml5Qrcode(file) {
+    if (typeof Html5Qrcode === 'undefined') return null;
+
+    try {
+        const qr = new Html5Qrcode('reader-placeholder');
+        const text = await qr.scanFile(file, false);
+        return { text, points: null };
+    } catch {
+        return null;
     }
 }
 
 function drawQrScannerBounds(points) {
-    if (!points || points.length < 4) {
-        return;
-    }
+    if (!points || points.length < 4) return;
+
+    // Scale stroke and markers with the image so they look the same on small and large images
+    const size = Math.max(canvas.width, canvas.height);
+    const lineWidth = Math.max(3, size / 150);
+    const radius = Math.max(5, size / 80);
 
     ctx.save();
 
-    // Outline
     ctx.beginPath();
     ctx.moveTo(points[0].x, points[0].y);
-
     for (let i = 1; i < points.length; i++) {
         ctx.lineTo(points[i].x, points[i].y);
     }
-
     ctx.closePath();
-    ctx.lineWidth = 10;
+    ctx.lineWidth = lineWidth;
     ctx.strokeStyle = '#00ff00';
     ctx.stroke();
 
-    // Corner markers
     for (const p of points) {
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 20, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
         ctx.fillStyle = '#ff0000';
         ctx.fill();
     }
@@ -217,36 +277,10 @@ function drawQrScannerBounds(points) {
     ctx.restore();
 }
 
-function dataURLToFile(dataurl) {
-    const arr = dataurl.split(",");
-    const mime = arr[0].match(/:(.*?);/)[1];
-
-    const bstr = atob(arr[1]);
-    let n = bstr.length;
-
-    const u8arr = new Uint8Array(n);
-
-    while (n--) {
-        u8arr[n] = bstr.charCodeAt(n);
-    }
-
-    return new File([u8arr], "qr.png", { type: mime });
-}
-
-function drawQRBounds(loc) {
-    ctx.lineWidth = 4;
-    ctx.strokeStyle = "#00ff00";
-
-    ctx.beginPath();
-    ctx.moveTo(loc.topLeftCorner.x, loc.topLeftCorner.y);
-    ctx.lineTo(loc.topRightCorner.x, loc.topRightCorner.y);
-    ctx.lineTo(loc.bottomRightCorner.x, loc.bottomRightCorner.y);
-    ctx.lineTo(loc.bottomLeftCorner.x, loc.bottomLeftCorner.y);
-    ctx.closePath();
-    ctx.stroke();
+function showError(msg) {
+    result.className = 'error';
+    result.textContent = msg;
 }
 </script>
-
-    <div id="reader-placeholder" style="display:none"></div>
   </body>
 </html>
